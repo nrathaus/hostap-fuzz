@@ -40,6 +40,7 @@
 #include "common/wpa_ctrl.h"
 #include "common/ieee802_11_common.h"
 #include "common/ieee802_11_defs.h"
+#include "common/fuzz.h"
 #include "common/hw_features_common.h"
 #include "common/gas_server.h"
 #include "common/dpp.h"
@@ -1166,6 +1167,189 @@ static void wpas_verify_ssid_beacon_prot(struct wpa_supplicant *wpa_s)
  * This function is called whenever the connection state changes, e.g.,
  * association is completed for WPA/WPA2 4-Way Handshake is started.
  */
+#ifdef CONFIG_FUZZ
+
+/*
+ * Cycle the association once it completes, so the next session sends the next
+ * fuzz case.
+ *
+ * The station needs this more than the AP does. One session sends one
+ * Authentication frame per transaction, one Association Request and two
+ * EAPOL-Key frames -- about one case per target -- and then stays connected
+ * for as long as the run lasts. Without this, a run of any length covers four
+ * cases, and the first nine per target are the warm-up, so it covers none.
+ *
+ * Deliberately not conditional on how the session ended. A session that
+ * failed is as good a source of the next case as one that succeeded, and
+ * reconnecting only after success would quietly stop the sweep at the first
+ * mutation the AP refused -- which is to say, at the first interesting one.
+ *
+ * FUZZ_RECONNECT_MS <= 0 leaves the station connected, which is what you want
+ * when fuzzing anything past the handshake. This mirrors FUZZ_DISCONNECT_MS
+ * on the AP side.
+ */
+/*
+ * Drop the anti-abuse backoff between cases.
+ *
+ * wpa_supplicant counts consecutive authentication failures per network and
+ * refuses to try again for a while: 10s, then 20, 30, 60, 90, 120, and 300
+ * once the count passes fifty (see wpas_auth_failed). For a real client that
+ * is correct -- it is what stops a laptop hammering an AP it cannot join.
+ *
+ * A fuzzing station fails on purpose and fails almost every case, so the
+ * counter only ever climbs and the run spends its time waiting out a penalty
+ * for working as intended. Measured here the station sat in WPA_SCANNING for
+ * about a minute between cases, the 60s tier, and it would have reached the
+ * 300s tier and stayed there -- which is the real reason a long run gets
+ * slower the longer it goes, and why the first campaign's bursts varied by
+ * four times for no visible reason.
+ *
+ * Cleared on every forced cycle, so each case starts from a clean counter.
+ * The ignore list goes with it: a BSSID put there after a failure is skipped
+ * even once the network itself is re-enabled, and here there is exactly one
+ * BSSID worth talking to.
+ *
+ * This is a deliberate removal of a safety behaviour, and it belongs only in
+ * a build whose entire purpose is to generate those failures. Nothing outside
+ * CONFIG_FUZZ reaches it.
+ */
+static void fuzz_clear_backoff(struct wpa_supplicant *wpa_s)
+{
+	struct wpa_ssid *ssid;
+
+	if (!wpa_s->conf)
+		return;
+
+	for (ssid = wpa_s->conf->ssid; ssid; ssid = ssid->next)
+		wpas_clear_temp_disabled(wpa_s, ssid, 1);
+	wpa_bssid_ignore_clear(wpa_s);
+}
+
+
+static void fuzz_force_reconnect(void *eloop_ctx, void *timeout_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+
+	wpa_printf(MSG_INFO, "[fuzz] {\"msg\":\"reconnect\"}");
+	fuzz_clear_backoff(wpa_s);
+	wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_DEAUTH_LEAVING);
+	/* deauthenticate() sets wpa_s->disconnected, which would keep the
+	 * station down for good; this is what clears it and asks for the
+	 * next attempt. */
+	wpas_request_connection(wpa_s);
+}
+
+
+static void fuzz_schedule_reconnect(struct wpa_supplicant *wpa_s)
+{
+	int delay_ms;
+
+	if (!fuzz_enabled())
+		return;
+
+	delay_ms = fuzz_env_int("FUZZ_RECONNECT_MS", 1000);
+	if (delay_ms <= 0)
+		return;
+
+	eloop_cancel_timeout(fuzz_force_reconnect, wpa_s, NULL);
+	eloop_register_timeout(delay_ms / 1000, (delay_ms % 1000) * 1000,
+			       fuzz_force_reconnect, wpa_s, NULL);
+}
+
+
+/*
+ * Bound a connection attempt that is going nowhere.
+ *
+ * fuzz_schedule_reconnect is reached only from the WPA_COMPLETED arm of the
+ * state hook, so for all its comment says otherwise it only ever fired for a
+ * session that SUCCEEDED. A mutation that breaks the handshake -- which is
+ * every case this run exists to find -- left the station on its native retry
+ * path instead: the AP retransmits M1, gives up, deauthenticates, and the
+ * station rescans and backs off. Measured against a real AP that is about
+ * seventeen seconds per attempt, against roughly one for the forced path, so
+ * the sweep ran several times slower from the first case that worked and
+ * never recovered. A fuzzer that is punished for succeeding reports the
+ * surface it covered as far larger than the surface it actually reached.
+ *
+ * The deadline is re-armed on every state change, so what it bounds is time
+ * WITHOUT PROGRESS, not total time. A slow handshake that is still advancing
+ * is never cut short -- each transition buys it another full interval -- while
+ * one stalled in 4-Way, or sitting in the post-failure backoff, is abandoned
+ * and the next case goes out. That distinction is what keeps this from
+ * silently truncating valid sessions and crediting the run with cases the AP
+ * never finished answering.
+ *
+ * Deliberately covers WPA_DISCONNECTED and WPA_SCANNING as well as the
+ * handshake states: after a refused mutation most of the lost time is spent
+ * in the backoff between attempts, not in the attempt.
+ *
+ * FUZZ_ATTEMPT_MS <= 0 disables the deadline and restores the old behaviour.
+ */
+static int fuzz_state_is_attempt(enum wpa_states state)
+{
+	switch (state) {
+	case WPA_DISCONNECTED:
+	case WPA_SCANNING:
+	case WPA_AUTHENTICATING:
+	case WPA_ASSOCIATING:
+	case WPA_ASSOCIATED:
+	case WPA_4WAY_HANDSHAKE:
+	case WPA_GROUP_HANDSHAKE:
+		return 1;
+	default:
+		/* WPA_COMPLETED is the success path and belongs to
+		 * fuzz_schedule_reconnect; WPA_INACTIVE and
+		 * WPA_INTERFACE_DISABLED mean the radio is not ours to drive,
+		 * and forcing a connection there would fight the rig rather
+		 * than the AP. */
+		return 0;
+	}
+}
+
+
+static void fuzz_attempt_expired(void *eloop_ctx, void *timeout_ctx)
+{
+	struct wpa_supplicant *wpa_s = eloop_ctx;
+
+	wpa_printf(MSG_INFO,
+		   "[fuzz] {\"msg\":\"attempt_timeout\",\"state\":\"%s\"}",
+		   wpa_supplicant_state_txt(wpa_s->wpa_state));
+	wpa_supplicant_deauthenticate(wpa_s, WLAN_REASON_DEAUTH_LEAVING);
+	/* Without this the deadline fires against a network that is still
+	 * serving its penalty, so it re-arms every interval and achieves
+	 * nothing: the measured symptom was fifteen consecutive timeouts in
+	 * WPA_SCANNING, one per 4s, adding up to exactly the 60s tier. */
+	fuzz_clear_backoff(wpa_s);
+	/* As in fuzz_force_reconnect: deauthenticate() latches
+	 * wpa_s->disconnected, and only this clears it. */
+	wpas_request_connection(wpa_s);
+}
+
+
+static void fuzz_track_attempt(struct wpa_supplicant *wpa_s,
+			       enum wpa_states state)
+{
+	int delay_ms;
+
+	if (!fuzz_enabled())
+		return;
+
+	/* Cancel first and unconditionally: this is the re-arm that makes the
+	 * deadline measure stalled time rather than elapsed time, and it is
+	 * also what disarms it on the states that are not an attempt. */
+	eloop_cancel_timeout(fuzz_attempt_expired, wpa_s, NULL);
+
+	delay_ms = fuzz_env_int("FUZZ_ATTEMPT_MS", 4000);
+	if (delay_ms <= 0 || !fuzz_state_is_attempt(state))
+		return;
+
+	eloop_register_timeout(delay_ms / 1000, (delay_ms % 1000) * 1000,
+			       fuzz_attempt_expired, wpa_s, NULL);
+}
+
+#endif /* CONFIG_FUZZ */
+
+
 void wpa_supplicant_set_state(struct wpa_supplicant *wpa_s,
 			      enum wpa_states state)
 {
@@ -1242,6 +1426,12 @@ void wpa_supplicant_set_state(struct wpa_supplicant *wpa_s,
 
 	if (state != WPA_SCANNING)
 		wpa_supplicant_notify_scanning(wpa_s, 0);
+
+#ifdef CONFIG_FUZZ
+	fuzz_track_attempt(wpa_s, state);
+	if (state == WPA_COMPLETED)
+		fuzz_schedule_reconnect(wpa_s);
+#endif /* CONFIG_FUZZ */
 
 	if (state == WPA_COMPLETED && wpa_s->new_connection) {
 		struct wpa_ssid *ssid = wpa_s->current_ssid;

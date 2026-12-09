@@ -15,6 +15,7 @@
 #include "common/ieee802_11_defs.h"
 #include "common/ieee802_11_common.h"
 #include "common/ocv.h"
+#include "common/fuzz.h"
 #include "common/ptksa_cache.h"
 #include "crypto/crypto.h"
 #include "eapol_supp/eapol_supp_sm.h"
@@ -2724,6 +2725,47 @@ no_fils:
 		return;
 	}
 
+	/*
+	 * The station's own Authentication frame body, mutated before it is
+	 * handed to the driver, which builds the header around it. Every hook
+	 * in src/ap points AP to station; these reach the AP's parsers.
+	 *
+	 * It happens before the transcript below rather than after, so that
+	 * what the station records is what the station sent. Mutating
+	 * afterwards would leave the two sides computing over different bytes
+	 * and the exchange would fail at the first integrity check.
+	 *
+	 * In place and at a fixed length: the body is never longer or shorter
+	 * than the one that was built.
+	 */
+	if (resp && params.auth_data == wpabuf_head(resp)) {
+		u8 *body = wpabuf_mhead_u8(resp);
+		size_t n = params.auth_data_len;
+
+		switch (params.auth_alg) {
+#ifdef CONFIG_SAE
+		case WPA_AUTH_ALG_SAE:
+			/* Commit and confirm are separate targets: they are
+			 * read by different code on the far side, and sharing
+			 * one case counter would mean each spends the other's
+			 * cases. Both labels stay literals at the call site. */
+			if (start)
+				apply_mutation("sta-auth-sae-commit",
+					       FUZZ_TYPE_FRAME_BODY, body, n);
+			else
+				apply_mutation("sta-auth-sae-confirm",
+					       FUZZ_TYPE_FRAME_BODY, body, n);
+			break;
+#endif /* CONFIG_SAE */
+		default:
+			/* Any algorithm without a target of its own still
+			 * carries a body here and is still mutated. */
+			apply_mutation("sta-auth", FUZZ_TYPE_FRAME_BODY,
+				       body, n);
+			break;
+		}
+	}
+
 #ifdef CONFIG_IEEE8021X_AUTH
 	if (wpa_s->auth_1x &&
 	    sme_add_to_auth_transcript(wpa_s, params.auth_data,
@@ -2952,6 +2994,9 @@ static int sme_external_auth_send_sae_commit(struct wpa_supplicant *wpa_s,
 				    wpa_s->sme.seq_num, status,
 				    wpa_s->sme.ext_ml_auth ?
 				    wpa_s->own_addr : NULL);
+	/* The whole frame, header included, so the engine skips the header. */
+	apply_mutation("sta-ext-sae-commit", FUZZ_TYPE_IEEE80211_MGMT,
+		       wpabuf_mhead_u8(buf), wpabuf_len(buf));
 	wpa_drv_send_mlme(wpa_s, wpabuf_head(buf), wpabuf_len(buf), 1,
 			  wpa_s->sme.ext_auth_freq, 0);
 	wpabuf_free(resp);
@@ -3071,6 +3116,9 @@ static void sme_external_auth_send_sae_confirm(struct wpa_supplicant *wpa_s,
 				    wpa_s->sme.ext_ml_auth ?
 				    wpa_s->own_addr : NULL);
 
+	/* The whole frame, header included, so the engine skips the header. */
+	apply_mutation("sta-ext-sae-confirm", FUZZ_TYPE_IEEE80211_MGMT,
+		       wpabuf_mhead_u8(buf), wpabuf_len(buf));
 	wpa_drv_send_mlme(wpa_s, wpabuf_head(buf), wpabuf_len(buf), 1,
 			  wpa_s->sme.ext_auth_freq, 0);
 	wpabuf_free(resp);
@@ -5830,6 +5878,19 @@ mscs_fail:
 		params.freq.freq);
 
 	wpa_supplicant_set_state(wpa_s, WPA_ASSOCIATING);
+
+	/*
+	 * The Association Request's element chain, which on the far side is
+	 * read by the AP's element parser and by everything that parser hands
+	 * an element to. It is mutated here, before the supplicant parses its
+	 * own copy below and before wpa_sm_set_assoc_wpa_ie() records it, so
+	 * that both sides agree on what was sent; mutating after that record
+	 * would get the four-way handshake refused on an RSNE mismatch and
+	 * nothing past it would ever run.
+	 */
+	if (params.wpa_ie == wpa_s->sme.assoc_req_ie && params.wpa_ie_len)
+		apply_mutation("sta-assoc-req", FUZZ_TYPE_FRAME_BODY,
+			       wpa_s->sme.assoc_req_ie, params.wpa_ie_len);
 
 	if (params.wpa_ie == NULL ||
 	    ieee802_11_parse_elems(params.wpa_ie, params.wpa_ie_len, &elems, 0)

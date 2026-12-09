@@ -1090,7 +1090,9 @@ static int send_auth_reply(struct hostapd_data *hapd, struct sta_info *sta,
 
 #endif /* CONFIG_IEEE8021X_AUTH */
 
-	apply_mutation(dbg, FUZZ_TYPE_IEEE80211_MGMT, (u8 *) reply, rlen);
+	/* 'dbg' is the target, and every caller passes it as FUZZ_TARGET(),
+	 * which is what declares it. */
+	fuzz_apply_mutation(dbg, FUZZ_TYPE_IEEE80211_MGMT, (u8 *) reply, rlen);
 
 	if (hostapd_drv_send_mlme(hapd, reply, rlen, 0, NULL, 0, 0) < 0)
 		wpa_printf(MSG_INFO, "send_auth_reply: send failed");
@@ -1111,7 +1113,7 @@ static void send_8021x_auth_reply(struct hostapd_data *hapd,
 {
 	send_auth_reply(hapd, sta, sta->addr, WLAN_AUTH_802_1X,
 			auth_transaction, resp, wpabuf_head(ies),
-			wpabuf_len(ies), "send-8021x-auth-reply");
+			wpabuf_len(ies), FUZZ_TARGET("send-8021x-auth-reply"));
 
 	if (sta->added_unassoc && (resp != WLAN_STATUS_SUCCESS &&
 				   resp != WLAN_STATUS_802_1_X_AUTH_SUCCESS)) {
@@ -1134,7 +1136,7 @@ static void handle_auth_ft_finish(void *ctx, const u8 *dst,
 
 	reply_res = send_auth_reply(hapd, NULL, dst, WLAN_AUTH_FT,
 				    auth_transaction, status, ies, ies_len,
-				    "auth-ft-finish");
+				    FUZZ_TARGET("auth-ft-finish"));
 
 	sta = ap_get_sta(hapd, dst);
 	if (sta == NULL)
@@ -1677,7 +1679,7 @@ static int auth_sae_send_commit(struct hostapd_data *hapd,
 	reply_res = send_auth_reply(hapd, sta, sta->addr,
 				    WLAN_AUTH_SAE, 1,
 				    status, wpabuf_head(data),
-				    wpabuf_len(data), "sae-send-commit");
+				    wpabuf_len(data), FUZZ_TARGET("sae-send-commit"));
 
 	wpabuf_free(data);
 
@@ -1698,7 +1700,7 @@ static int auth_sae_send_confirm(struct hostapd_data *hapd,
 	reply_res = send_auth_reply(hapd, sta, sta->addr,
 				    WLAN_AUTH_SAE, 2,
 				    WLAN_STATUS_SUCCESS, wpabuf_head(data),
-				    wpabuf_len(data), "sae-send-confirm");
+				    wpabuf_len(data), FUZZ_TARGET("sae-send-confirm"));
 
 	wpabuf_free(data);
 
@@ -2343,7 +2345,7 @@ static void handle_auth_sae(struct hostapd_data *hapd, struct sta_info *sta,
 		send_auth_reply(hapd, sta, sta->addr,
 				WLAN_AUTH_SAE,
 				auth_transaction, resp, pos, end - pos,
-				"auth-sae-reflection-attack");
+				FUZZ_TARGET("auth-sae-reflection-attack"));
 		goto remove_sta;
 	}
 
@@ -2355,7 +2357,7 @@ static void handle_auth_sae(struct hostapd_data *hapd, struct sta_info *sta,
 				auth_transaction, resp,
 				wpabuf_head(hapd->conf->sae_commit_override),
 				wpabuf_len(hapd->conf->sae_commit_override),
-				"sae-commit-override");
+				FUZZ_TARGET("sae-commit-override"));
 		goto remove_sta;
 	}
 #endif /* CONFIG_TESTING_OPTIONS */
@@ -2670,7 +2672,7 @@ reply:
 				WLAN_AUTH_SAE,
 				auth_transaction, resp,
 				data ? wpabuf_head(data) : (u8 *) "",
-				data ? wpabuf_len(data) : 0, "auth-sae");
+				data ? wpabuf_len(data) : 0, FUZZ_TARGET("auth-sae"));
 		sae_sme_send_external_auth_status(hapd, sta, resp);
 	}
 
@@ -4615,7 +4617,7 @@ static void handle_auth_fils_finish(struct hostapd_data *hapd,
 		WLAN_AUTH_FILS_SK_PFS : WLAN_AUTH_FILS_SK;
 	send_auth_reply(hapd, sta, sta->addr, auth_alg, 2, resp,
 			data ? wpabuf_head(data) : (u8 *) "",
-			data ? wpabuf_len(data) : 0, "auth-fils-finish");
+			data ? wpabuf_len(data) : 0, FUZZ_TARGET("auth-fils-finish"));
 	wpabuf_free(data);
 
 	if (resp == WLAN_STATUS_SUCCESS) {
@@ -5445,7 +5447,7 @@ static void handle_auth_pasn(struct hostapd_data *hapd, struct sta_info *sta,
 				WLAN_AUTH_TR_SEQ_PASN_AUTH2,
 				WLAN_STATUS_REJECTED_INVALID_SECURITY_PROFILE,
 				NULL, 0,
-				"pasn-sec-profile-reject");
+				FUZZ_TARGET("pasn-sec-profile-reject"));
 			/* Do not free the STA here: the reply frame queued
 			 * above has not been transmitted yet. Let the
 			 * deferred added_unassoc cleanup in handle_auth_cb()
@@ -6093,7 +6095,7 @@ static void handle_auth(struct hostapd_data *hapd,
 				    auth_alg == WLAN_AUTH_SAE ?
 				    auth_transaction : auth_transaction + 1,
 				    resp, resp_ies, resp_ies_len,
-				    "handle-auth");
+				    FUZZ_TARGET("handle-auth"));
 
 	if (sta && sta->added_unassoc && (resp != WLAN_STATUS_SUCCESS ||
 					  reply_res != WLAN_STATUS_SUCCESS)) {

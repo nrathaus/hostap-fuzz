@@ -51,6 +51,26 @@ Worth asserting in CI or a Dockerfile, since the failure mode is silence:
 ./hostapd/hostapd -v 2>&1 | grep -q -- -fuzz || { echo "NOT a fuzzing build"; exit 1; }
 ```
 
+The marker says `CONFIG_FUZZ` was set, not which hooks survived. A fuzzing build's `-v`
+also prints every target compiled into that binary, and no other:
+
+```
+fuzz targets: eapol probe_resp assoc_resp deauth handle-auth auth-sae ...
+```
+
+Check for the names you drive, not for the marker:
+
+```sh
+./wpa_supplicant/wpa_supplicant -v | grep '^fuzz targets:' | grep -qw sta-eapol || exit 1
+```
+
+The line is built by the linker, not kept by hand. `apply_mutation()` takes the target as
+a string literal and places a pointer to it in a `fuzz_targets` section, and `-v` walks
+that section. A hook that is `#ifdef`'d out or not linked into a program is missing from
+that program's line. Where the target is not a literal (`send_auth_reply()`'s `dbg`), the
+call site uses `fuzz_apply_mutation()` and each caller declares its name with
+`FUZZ_TARGET("...")`. Anything else fails to compile.
+
 Build with ASan. The whole point is catching memory errors, and without it you only see
 the ones that happen to segfault on their own:
 
@@ -60,8 +80,10 @@ make CFLAGS="-fsanitize=address -fno-omit-frame-pointer -g -O1" LDFLAGS="-fsanit
 ```
 
 `fuzz.c` needs `json.o` and `base64.o`; `CONFIG_FUZZ` declares `NEED_JSON` and
-`NEED_BASE64` for you. `wpa_supplicant` also compiles `src/ap`, so it picks up `fuzz.o`
-under `CONFIG_AP` — it links with or without `CONFIG_FUZZ`.
+`NEED_BASE64` for you. `wpa_supplicant` builds from `wpa_supplicant/defconfig-fuzz`; its
+`CONFIG_FUZZ` block sits outside `CONFIG_AP`, because the station hooks (`sta-*`) are on
+transmit paths `CONFIG_AP` does not guard. With `CONFIG_AP` (which `CONFIG_MESH` and
+`CONFIG_P2P` turn on) it also carries the `src/ap` hooks, and declares them.
 
 ## Run
 

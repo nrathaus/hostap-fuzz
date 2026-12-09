@@ -624,15 +624,40 @@ static void apply_mutation_int(const char *target, enum fuzz_frame_type type,
 }
 
 
-void apply_mutation(const char *target, enum fuzz_frame_type type, u8 *reply,
-		    size_t len)
+void fuzz_apply_mutation(const char *target, enum fuzz_frame_type type,
+			 u8 *reply, size_t len)
 {
 	apply_mutation_int(target, type, reply, len, 0);
 }
 
 
-void apply_mutation_defer_log(const char *target, enum fuzz_frame_type type,
-			      u8 *reply, size_t len)
+void fuzz_apply_mutation_defer_log(const char *target,
+				   enum fuzz_frame_type type,
+				   u8 *reply, size_t len)
 {
 	apply_mutation_int(target, type, reply, len, 1);
+}
+
+
+/*
+ * The linker defines these around the fuzz_targets section that FUZZ_TARGET()
+ * fills. Weak, so a program with no hook linked in still links, and then
+ * declares nothing.
+ */
+extern const char *const __start_fuzz_targets[] __attribute__((weak));
+extern const char *const __stop_fuzz_targets[] __attribute__((weak));
+
+void fuzz_print_targets(FILE *out)
+{
+	const char *const *t, *const *u;
+
+	fprintf(out, "fuzz targets:");
+	for (t = __start_fuzz_targets; t && t < __stop_fuzz_targets; t++) {
+		for (u = __start_fuzz_targets; u < t; u++)
+			if (os_strcmp(*u, *t) == 0)
+				break;
+		if (u == t)
+			fprintf(out, " %s", *t);
+	}
+	fprintf(out, "\n");
 }

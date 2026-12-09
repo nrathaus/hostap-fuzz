@@ -21,6 +21,7 @@
 #include "common/version.h"
 #include "common/dpp.h"
 #include "common/proc_coord.h"
+#include "common/fuzz.h"
 #include "drivers/driver.h"
 #include "eap_server/eap.h"
 #include "eap_server/tncs.h"
@@ -614,6 +615,7 @@ static void show_version(void)
 		"Frame fuzzing hooks are COMPILED IN: this build mutates the\n"
 		"frames it transmits and must not be used as a real AP.\n"
 		"Set FUZZ_DISABLE=1 to run it unmodified.\n");
+	fuzz_print_targets(stderr);
 #endif /* CONFIG_FUZZ */
 }
 
